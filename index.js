@@ -1,0 +1,348 @@
+import { mkdir, readFile, writeFile, readdir, stat, unlink } from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn, execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const API = '/dsh-feeds/api';
+
+function dataDir() {
+  const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+  return path.join(home, 'integrations', 'dsh-feeds');
+}
+function configPath() { return path.join(dataDir(), 'config.json'); }
+function digestDir() { return path.join(dataDir(), 'digests'); }
+
+const DEFAULT_CONFIG = {
+  weibo: { cookies: '', accounts: [], keywords: [] },
+  x: { cookies: '', accounts: [], keywords: [], python: '', proxy: '' },
+  llm: { provider: '', model: '' },
+  schedule: { times: ['12:00', '18:00'] },
+  maxItems: 160,
+  retentionDays: 7,
+};
+
+async function loadConfig() {
+  try {
+    const raw = JSON.parse(await readFile(configPath(), 'utf8'));
+    return { ...DEFAULT_CONFIG, ...raw,
+      weibo: { ...DEFAULT_CONFIG.weibo, ...(raw.weibo || {}) },
+      x: { ...DEFAULT_CONFIG.x, ...(raw.x || {}) },
+      llm: { ...DEFAULT_CONFIG.llm, ...(raw.llm || {}) },
+      schedule: { ...DEFAULT_CONFIG.schedule, ...(raw.schedule || {}) } };
+  } catch { return structuredClone(DEFAULT_CONFIG); }
+}
+async function saveConfig(cfg) {
+  await mkdir(dataDir(), { recursive: true, mode: 0o700 });
+  await writeFile(configPath(), JSON.stringify(cfg, null, 2), { mode: 0o600 });
+}
+function publicConfig(cfg) {
+  return {
+    ...cfg,
+    weibo: { ...cfg.weibo, cookies: cfg.weibo.cookies ? '已配置' : '' },
+    x: { ...cfg.x, cookies: cfg.x.cookies ? '已配置' : '' },
+  };
+}
+function mergeSecrets(incoming, current) {
+  const next = structuredClone(current);
+  for (const key of ['weibo', 'x']) {
+    const c = incoming?.[key];
+    if (!c) continue;
+    if (Object.hasOwn(c, 'cookies')) next[key].cookies = c.cookies === '已配置' ? current[key].cookies : (c.cookies || '');
+    if (Array.isArray(c.accounts)) next[key].accounts = c.accounts;
+    if (Array.isArray(c.keywords)) next[key].keywords = c.keywords;
+    if (typeof c.python === "string") next[key].python = c.python;
+    if (typeof c.proxy === "string") next[key].proxy = c.proxy;
+  }
+  if (incoming?.llm) next.llm = { ...next.llm, ...incoming.llm };
+  if (incoming?.schedule?.times) next.schedule.times = incoming.schedule.times;
+  if (incoming?.maxItems) next.maxItems = incoming.maxItems;
+  if (incoming?.retentionDays !== undefined) next.retentionDays = Number(incoming.retentionDays);
+  return next;
+}
+
+function cleanText(html) {
+  return String(html || '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseWeiboTime(raw, now = new Date()) {
+  const s = String(raw || '').trim();
+  let m;
+  if ((m = s.match(/^(\d+)\s*分钟前/))) return new Date(now.getTime() - Number(m[1]) * 60000);
+  if ((m = s.match(/^(\d+)\s*小时前/))) return new Date(now.getTime() - Number(m[1]) * 3600000);
+  if ((m = s.match(/^今天\s*(\d{1,2}):(\d{2})/))) {
+    const d = new Date(now); d.setHours(Number(m[1]), Number(m[2]), 0, 0); return d;
+  }
+  if ((m = s.match(/^昨天\s*(\d{1,2}):(\d{2})/))) {
+    const d = new Date(now); d.setDate(d.getDate() - 1); d.setHours(Number(m[1]), Number(m[2]), 0, 0); return d;
+  }
+  if ((m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})/))) {
+    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]));
+  }
+  if ((m = s.match(/^([A-Za-z]{3}) ([A-Za-z]{3}) (\d{1,2}) (\d{2}):(\d{2}):(\d{2}) \+0800 (\d{4})/))) {
+    const months = { Jan:0,Feb:1,Mar:2,Apr:3,May:4,Jun:5,Jul:6,Aug:7,Sep:8,Oct:9,Nov:10,Dec:11 };
+    if (months[m[2]] !== undefined) return new Date(Number(m[7]), months[m[2]], Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+  }
+  return null;
+}
+
+async function weiboGet(params, cookies) {
+  const url = 'https://m.weibo.cn/api/container/getIndex?' + new URLSearchParams(params).toString();
+  const res = await fetch(url, {
+    headers: {
+      cookie: cookies,
+      'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+      accept: 'application/json',
+    },
+  });
+  if (!res.ok) throw new Error('weibo HTTP ' + res.status);
+  return res.json();
+}
+
+function weiboPosts(cards, now) {
+  const out = [];
+  const visit = (card) => {
+    const mb = card?.mblog;
+    if (mb) {
+      const text = cleanText(mb.text);
+      const dt = parseWeiboTime(mb.created_at, now);
+      if (text.length >= 15 && dt && now - dt <= 26 * 3600000) {
+        out.push({
+          id: String(mb.id),
+          author: mb.user?.screen_name || '',
+          text,
+          url: 'https://m.weibo.cn/detail/' + mb.id,
+          time: dt.toISOString(),
+          likes: Number(mb.attitudes_count || 0),
+        });
+      }
+    }
+    for (const child of card?.card_group || []) visit(child);
+  };
+  for (const card of cards || []) visit(card);
+  return out;
+}
+
+async function collectWeibo(cfg) {
+  if (!cfg.weibo.cookies) throw new Error('请先在设置里填写微博 cookie');
+  const now = new Date();
+  const posts = [];
+  for (const uid of cfg.weibo.accounts) {
+    try {
+      const data = await weiboGet({ type: 'uid', value: uid, containerid: '107603' + uid }, cfg.weibo.cookies);
+      posts.push(...weiboPosts(data?.data?.cards, now));
+    } catch (e) { /* keep going */ }
+    await new Promise(r => setTimeout(r, 2000));
+  }
+  for (const kw of cfg.weibo.keywords) {
+    try {
+      const data = await weiboGet({ containerid: '100103type=1&q=' + kw, page_type: 'searchall' }, cfg.weibo.cookies);
+      posts.push(...weiboPosts(data?.data?.cards, now));
+    } catch (e) { /* keep going */ }
+    await new Promise(r => setTimeout(r, 2000));
+  }
+  const seen = new Set();
+  const uniq = posts.filter(p => !seen.has(p.id) && seen.add(p.id));
+  uniq.sort((a, b) => b.time.localeCompare(a.time));
+  return uniq.slice(0, cfg.maxItems || 160);
+}
+
+async function ensureXPython(cfg) {
+  if (cfg.x.python) return cfg.x.python;
+  const venvDir = path.join(dataDir(), 'venv');
+  const venvPy = path.join(venvDir, 'bin', 'python');
+  if (existsSync(venvPy)) {
+    try { execFileSync(venvPy, ['-c', 'import twscrape'], { stdio: 'ignore' }); return venvPy; } catch {}
+  }
+  if (!existsSync(venvPy)) {
+    execFileSync('python3', ['-m', 'venv', venvDir], { timeout: 120000 });
+  }
+  execFileSync(venvPy, ['-m', 'pip', 'install', '-q', 'twscrape'], { timeout: 600000 });
+  return venvPy;
+}
+
+async function collectX(cfg) {
+  if (!cfg.x.cookies) throw new Error('请先在设置里填写 X cookie');
+  const script = fileURLToPath(new URL('./collectors/x.py', import.meta.url));
+  const python = cfg.x.python || await ensureXPython(cfg);
+  const payload = JSON.stringify({
+    cookies: cfg.x.cookies,
+    db: path.join(dataDir(), 'twscrape.db'),
+    accounts: cfg.x.accounts,
+    keywords: cfg.x.keywords,
+    limit: 20,
+    maxItems: cfg.maxItems || 160,
+    proxy: cfg.x.proxy || '',
+  });
+  return await new Promise((resolve, reject) => {
+    const child = spawn(python, [script], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { err += d; });
+    child.on('error', e => reject(new Error('无法启动 Python：' + e.message)));
+    child.on('close', code => {
+      if (code !== 0) return reject(new Error(err.trim() || ('x.py exited ' + code)));
+      try { resolve(JSON.parse(out)); }
+      catch { reject(new Error('x.py 输出无法解析：' + out.slice(0, 200))); }
+    });
+    child.stdin.end(payload);
+  });
+}
+
+async function summarize(ctx, cfg, source, items) {
+  const provider = cfg.llm.provider, model = cfg.llm.model;
+  if (!provider || !model || !items.length) return '';
+  const label = source === 'x' ? 'X' : '微博';
+  const body = items.map((p, i) => (i + 1) + '. @' + p.author + ' ' + p.text.slice(0, 240) + ' ' + p.url).join("\n");
+  const prompt = "以下是最近抓取的" + label + "条目。请去重合并同一事件，输出四段：## 技术、## 产品、## 产业、## 海外。每条以 “- **短标题**：摘要（来源）” 格式，保留公司、数字、时间；不要编造。\n\n" + body;
+  const messages = [
+    { role: 'system', content: [{ type: 'text', text: '你是中文信息编辑。只输出 Markdown，不要解释。' }] },
+    { role: 'user', content: [{ type: 'text', text: prompt }] },
+  ];
+  let text = '';
+  for await (const chunk of ctx.llm.stream({ provider, model, messages, maxTokens: 3500, sessionId: 'dsh-feeds' })) {
+    if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') console.error('[dsh-feeds] llm failed', JSON.stringify(chunk.reason));
+    if (typeof chunk?.text === 'string' && (chunk.type === 'text-delta' || chunk.type === 'text')) text += chunk.text;
+    else if (typeof chunk?.delta === 'string' && chunk.type === 'text-delta') text += chunk.delta;
+  }
+  return text.trim();
+}
+
+async function pruneDigests(source, days) {
+  const keep = Number(days);
+  if (!keep || keep <= 0) return;
+  const cutoff = Date.now() - keep * 86400000;
+  try {
+    const files = await readdir(digestDir());
+    for (const f of files) {
+      if (!f.startsWith(source + '-') || !f.endsWith('.json')) continue;
+      const fp = path.join(digestDir(), f);
+      try {
+        const doc = JSON.parse(await readFile(fp, 'utf8'));
+        if (Date.parse(doc.created_at) < cutoff) await unlink(fp);
+      } catch {}
+    }
+  } catch {}
+}
+
+async function saveDigest(source, items, summary = '') {
+  await mkdir(digestDir(), { recursive: true, mode: 0o700 });
+  const now = new Date();
+  const local = new Date(now.getTime() + 8 * 3600 * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp = local.getUTCFullYear() + pad(local.getUTCMonth() + 1) + pad(local.getUTCDate()) + '-' + pad(local.getUTCHours()) + pad(local.getUTCMinutes()) + pad(local.getUTCSeconds());
+  const id = source + '-' + stamp;
+  const doc = {
+    id, source,
+    title: (source === 'weibo' ? '微博简报' : 'X 简报') + ' · ' + pad(local.getUTCMonth() + 1) + '-' + pad(local.getUTCDate()) + ' ' + pad(local.getUTCHours()) + ':' + pad(local.getUTCMinutes()),
+    created_at: now.toISOString(),
+    count: items.length,
+    summary,
+    items,
+  };
+  await writeFile(path.join(digestDir(), id + '.json'), JSON.stringify(doc, null, 2), { mode: 0o600 });
+  return { id, title: doc.title, created_at: doc.created_at, count: items.length };
+}
+
+async function listDigests(source) {
+  try {
+    const files = await readdir(digestDir());
+    const out = [];
+    for (const f of files) {
+      if (!f.endsWith('.json') || !f.startsWith(source + '-')) continue;
+      const doc = JSON.parse(await readFile(path.join(digestDir(), f), 'utf8'));
+      out.push({ id: doc.id, title: doc.title, created_at: doc.created_at, count: doc.count });
+    }
+    out.sort((a, b) => b.created_at.localeCompare(a.created_at));
+    return out;
+  } catch { return []; }
+}
+
+async function readDigest(id) {
+  if (!/^[a-z]+-[0-9T-]+$/u.test(id)) throw new Error('bad id');
+  return JSON.parse(await readFile(path.join(digestDir(), id + '.json'), 'utf8'));
+}
+
+async function readJson(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  if (!chunks.length) return {};
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+function send(res, status, body) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(body));
+
+
+
+
+}
+
+export const inject = ['webServer', 'llm'];
+
+export function apply(ctx) {
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'prefix', path: API,
+    handler: async (req, res) => {
+      try {
+        const url = new URL(req.url, 'http://localhost');
+        const route = url.pathname.slice(API.length) || '/';
+        if (route === '/config' && req.method === 'GET') return send(res, 200, publicConfig(await loadConfig()));
+        if (route === '/config' && req.method === 'POST') {
+          const incoming = await readJson(req);
+          const next = mergeSecrets(incoming, await loadConfig());
+          await saveConfig(next);
+          return send(res, 200, { ok: true });
+        }
+        if (route === '/digests' && req.method === 'GET') {
+          return send(res, 200, await listDigests(url.searchParams.get('source') || 'weibo'));
+        }
+        if (route === '/digest' && req.method === 'GET') {
+          return send(res, 200, await readDigest(url.searchParams.get('id') || ''));
+        }
+        if (route === '/run' && req.method === 'POST') {
+          const { source } = await readJson(req);
+          const cfg = await loadConfig();
+          const items = source === 'x' ? await collectX(cfg) : await collectWeibo(cfg);
+          const summary = await summarize(ctx, cfg, source === 'x' ? 'x' : 'weibo', items);
+          const meta = await saveDigest(source === 'x' ? 'x' : 'weibo', items, summary);
+          await pruneDigests(source === 'x' ? 'x' : 'weibo', cfg.retentionDays);
+          return send(res, 200, { ok: true, ...meta });
+        }
+        return send(res, 404, { error: 'not found' });
+      } catch (e) {
+        return send(res, 500, { error: String(e?.message || e) });
+      }
+    },
+  }), 'dsh-feeds api');
+
+  const lastRun = new Map();
+  const timer = setInterval(async () => {
+    try {
+      const cfg = await loadConfig();
+      const now = new Date();
+      const hm = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+      if (!(cfg.schedule.times || []).includes(hm)) return;
+      if (lastRun.get(hm)) return;
+      lastRun.set(hm, true);
+      for (const source of ['weibo', 'x']) {
+        try {
+          const items = source === 'x' ? await collectX(cfg) : await collectWeibo(cfg);
+          const summary = await summarize(ctx, cfg, source, items);
+          await saveDigest(source, items, summary);
+          await pruneDigests(source, cfg.retentionDays);
+        } catch (e) { console.error('[dsh-feeds] scheduled run failed', source, e); }
+      }
+    } catch {}
+  }, 30000);
+  ctx.effect(() => () => clearInterval(timer));
+}
