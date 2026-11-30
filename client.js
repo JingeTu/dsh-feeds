@@ -676,17 +676,28 @@ window.__ModuleLoader__.load({
               notice ? h('p', { style: { color: 'tomato', fontSize: 13, margin: '4px 0' } }, notice.message) : null,
               // 摘要本身是一个可选的提问对象：勾选框跟它的标题放在一起，
               // 让「这段整理过的内容也能选中」这件事一目了然。
-              hasSummary ? h('div', { style: { margin: '10px 0 4px', padding: '8px 10px', borderRadius: 8,
-                border: '1px solid rgba(29,155,240,.35)', background: withSummary ? 'rgba(29,155,240,.06)' : 'transparent' } },
+              // 摘要始终完整可读——它不会「失效」，只是暂时不参与这次提问。
+              // 所以用左侧状态条 + 淡描述表达选中与否，绝不用 opacity 把正文调灰：
+              // 那看起来像被禁用，用户还得眯着眼读。
+              hasSummary ? h('div', { style: { margin: '10px 0 4px', padding: '8px 10px 8px 12px', borderRadius: 8,
+                border: '1px solid rgba(127,127,127,.28)',
+                borderLeft: withSummary ? '3px solid #1d9bf0' : '3px solid rgba(127,127,127,.3)',
+                background: withSummary ? 'rgba(29,155,240,.05)' : 'transparent' } },
                 h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer',
                   fontSize: 13, fontWeight: 600, marginBottom: 6 } },
                   h('input', { type: 'checkbox', checked: withSummary, style: { flex: '0 0 auto', margin: 0 },
                     onChange: () => { setWithSummary(v => !v); setNotice(null); }, 'aria-label': '选中摘要' }),
-                  '简报摘要（可一并提问）'
+                  '简报摘要',
+                  h('span', { style: { fontWeight: 400, fontSize: 12, opacity: .6 } },
+                    withSummary ? '已包含在提问中' : '未勾选 —— 本次提问不含摘要')
                 ),
-                h('div', { style: { opacity: withSummary ? 1 : .45 } }, h(Markdown, { text: digest.summary }))
+                h('div', null, h(Markdown, { text: digest.summary }))
               ) : null,
-              (digest.items || []).map((p, i) => h('div', { key: i, style: { ...S.post, ...(sel.has(i) ? { background: 'rgba(29,155,240,.08)', borderRadius: 8, paddingLeft: 8, paddingRight: 8 } : {}) } },
+              // 选中的帖子与摘要用同一套视觉语言：左侧蓝色状态条 + 淡背景。
+              // 未选中时保持原样（不调暗），两者在同一屏里读起来才一致。
+              (digest.items || []).map((p, i) => h('div', { key: i, style: { ...S.post, borderRadius: sel.has(i) ? 8 : 0,
+                ...(sel.has(i) ? { background: 'rgba(29,155,240,.06)', borderLeft: '3px solid #1d9bf0',
+                  paddingLeft: 9, paddingRight: 8 } : { borderLeft: '3px solid transparent', paddingLeft: 9 }) } },
                 h('div', { style: S.text }, p.text),
                 h('div', { style: { ...S.meta, ...S.text, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
                   h('input', { type: 'checkbox', checked: sel.has(i), onChange: () => toggleSel(i), style: { flex: '0 0 auto', margin: 0 }, 'aria-label': '选中这条' }),
