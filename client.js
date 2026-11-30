@@ -8,7 +8,9 @@ window.__ModuleLoader__.load({
     const S = {
       overlay: { position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', flexDirection: 'column',
                  background: 'Canvas', color: 'CanvasText', boxSizing: 'border-box',
-                 maxWidth: '100vw', overflowX: 'hidden' },
+                 // 用 dvh 而不是 100%：移动端浏览器地址栏/工具栏收放时 100% 会按布局视口算，
+                 // 面板会比可视区高，底部的工具条被推到屏幕外——这正是「没贴底」的成因之一。
+                 height: '100dvh', maxWidth: '100vw', overflowX: 'hidden' },
       bar: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px', minWidth: 0,
              borderBottom: '1px solid rgba(127,127,127,.3)', boxSizing: 'border-box', flexWrap: 'wrap' },
       close: { width: 44, height: 44, flex: '0 0 44px', borderRadius: '50%', border: '1px solid rgba(127,127,127,.35)',
@@ -22,6 +24,10 @@ window.__ModuleLoader__.load({
       body: { flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '12px 16px 48px', maxWidth: 820,
               width: '100%', margin: '0 auto', boxSizing: 'border-box', minWidth: 0,
               overflowWrap: 'anywhere', wordBreak: 'break-word' },
+      // 详情页用：padding 去掉底部留白，改由下方固定的 askBar 自己撑开。
+      // 关键——sticky 的吸附边界是滚动容器的 padding box，只要这里留着 48px 的
+      // bottom padding，滚到底时工具条就会提前 48px 停住，在手机上表现为「没贴底」。
+      bodyDigest: { paddingBottom: 0 },
       item: { display: 'block', width: '100%', textAlign: 'left', padding: '10px 12px', margin: '6px 0',
               borderRadius: 10, border: '1px solid rgba(127,127,127,.25)', background: 'transparent',
               color: 'inherit', cursor: 'pointer', boxSizing: 'border-box' },
@@ -34,8 +40,11 @@ window.__ModuleLoader__.load({
               overflowWrap: 'anywhere', wordBreak: 'break-word', maxWidth: '100%', minWidth: 0 },
       text: { overflowWrap: 'anywhere', wordBreak: 'break-word', maxWidth: '100%' },
       link: { color: '#1d9bf0', textDecoration: 'none', wordBreak: 'break-all' },
-      askBar: { position: 'sticky', bottom: 0, display: 'flex', alignItems: 'center', gap: 8,
-                flexWrap: 'wrap', padding: '10px 4px', marginTop: 8,
+      // 不依赖 sticky（移动端上 sticky 贴底会受滚动容器 padding / 动态视口影响），
+      // 改为滚动区直接 flex-end 对齐、自身不伸缩，天然压在 body 底部。
+      askBar: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+                flex: '0 0 auto', marginTop: 'auto', position: 'relative', zIndex: 2,
+                padding: '10px 4px calc(10px + env(safe-area-inset-bottom, 0px))',
                 background: 'Canvas', borderTop: '1px solid rgba(127,127,127,.3)', boxSizing: 'border-box' },
       primary: { padding: '7px 14px', borderRadius: 8, cursor: 'pointer', fontSize: 14, fontWeight: 600,
                  border: '1px solid rgba(127,127,127,.3)', background: '#1d9bf0', color: '#fff' },
@@ -603,12 +612,15 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', style: S.small, onClick: () => run(tab), disabled: busy[tab] },
             busy[tab] ? '抓取中…' : (tab === 'weibo' ? '抓取微博' : '抓取 X'))
         ),
-        h('div', { style: S.body },
+        h('div', { style: digest && view === 'list' ? { ...S.body, ...S.bodyDigest, display: 'flex', flexDirection: 'column' } : S.body },
           err ? h('p', { style: { color: 'tomato' } }, err) : null,
           view === 'presets' ? h(PresetPicker, { cfg, onSaved: () => { api('/config').then(setCfg); loadList(tab); }, onClose: () => setView('list') }) :
           view === 'settings' ? h(Settings, { cfg, onSaved: () => api('/config').then(setCfg), onPresets: () => setView('presets') }) :
           digest ?
-            h('div', null,
+            h('div', { style: { display: 'flex', flexDirection: 'column', flex: '1 1 0%', minHeight: 0 } },
+              // 滚动区：只有内容滚动，工具条留在外面，保证永远贴底。
+              // 必须写死 flexBasis:0 + minHeight:0，否则内容高时把工具条挤成 0 高。
+              h('div', { style: { flex: '1 1 0%', minHeight: 0, overflowY: 'auto', overflowX: 'hidden', overflowWrap: 'anywhere', wordBreak: 'break-word' } },
               h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' } },
                 h('button', { type: 'button', style: S.small, onClick: () => { setDigest(null); setSel(new Set()); setNotice(null); } }, '返回列表'),
                 h('strong', { style: { minWidth: 0 } }, digest.title),
@@ -632,6 +644,7 @@ window.__ModuleLoader__.load({
                   h('button', { type: 'button', style: S.small, onClick: () => ask([i]), title: '把这条引用进对话，然后提问' }, '问')
                 )
               )),
+              ),
               h('div', { style: S.askBar },
                 h('span', { style: { fontSize: 13, opacity: .7 } },
                   sel.size ? `已选 ${sel.size} 条` + (sel.size > ASK_MAX_ITEMS ? `（上限 ${ASK_MAX_ITEMS}）` : '') : '勾选帖子可组合提问'),
