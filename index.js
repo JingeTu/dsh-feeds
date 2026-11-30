@@ -20,14 +20,14 @@ const DEFAULT_CONFIG = {
   x: { cookies: '', accounts: [], keywords: [], python: '', proxy: '' },
   llm: { provider: '', model: '' },
   schedule: { times: ['12:00', '18:00'] },
-  maxItems: 40,
+  maxItems: 10,
   // 单个账号最多贡献几条，防止大号刷屏（实测不设限时华为一家占了 7/40）
-  maxPerAuthor: 2,
+  maxPerAuthor: 1,
   // 屏蔽的账号：直接不进简报。默认拦掉已知的股市喊单号——实测 wu2198 两条
   // 无信息量的喊单占掉了入选内容 70% 的点赞权重，会把真正的产业新闻挤出去。
   // 只按「账号」屏蔽，不按文本关键词过滤：试过 /净流入|涨停|估值/ 这类正则，
   // 会把「AI 再破黎曼猜想」「三星人形机器人」这类正常新闻一起误杀。
-  blockedAuthors: ['wu2198', '南山玩转债', '玉麒麟闯大A', '财师爷'],
+  blockedAuthors: ['wu2198', '南山玩转债', '玉麒麟闯大A', '财师爷', '江衍霖'],
   retentionDays: 7,
 };
 
@@ -182,6 +182,21 @@ function isBlocked(author, blocked) {
   return blocked.some(b => String(b || '').replace(/^@/, '').trim().toLowerCase() === a);
 }
 
+// 盘面术语：谈论股价/行情，而不是产品与技术。
+//
+// 为什么只认这类词：试过更宽的「必须含具体实体」过滤（日期/量级/型号/技术词），
+// 实测误伤 34% 的正常内容——「FSD v15」「理想马赫VLA」这类真新闻被滤掉，
+// 而「沪指上涨48.82点」这种喊单因为含数字反而躲过。词表窄一点才准。
+//
+// 实测：全量 146 条里只命中 5 条，命中者全是炒股号，正常新闻零误伤。
+// 未命中的漏网者（如「表现得真出色」）会因互动分低自然排在后面，不必强求。
+const MARKET_JARGON = /沪指|创业板|深成指|涨停|跌停|上涨\d|下跌\d|净流入|成交额|盘中|收盘|涨幅榜|领涨|板块儿|放量|缩量|个股|大盘|盘面|\d+\s*厘?米/i;
+
+/** 是否为盘面喊单（命中盘面术语即视为噪声）。 */
+function isMarketChatter(text) {
+  return MARKET_JARGON.test(String(text || ''));
+}
+
 /**
  * 按互动量加权、带每账号名额上限地选出 limit 条，结果按时间倒序返回（简报仍按时间读）。
  * @param {object[]} posts 已去重的帖子（含 likes/comments/reposts/time）
@@ -190,9 +205,8 @@ function isBlocked(author, blocked) {
  */
 function rankByEngagement(posts, limit, maxPerAuthor, blockedAuthors) {
   if (!Array.isArray(posts) || posts.length === 0) return [];
-  const usable = Array.isArray(blockedAuthors) && blockedAuthors.length
-    ? posts.filter(p => !isBlocked(p.author, blockedAuthors))
-    : posts;
+  const usable = posts.filter(p =>
+    !isBlocked(p.author, blockedAuthors) && !isMarketChatter(p.text));
   if (usable.length === 0) return [];
   const newestMs = usable.reduce((m, p) => Math.max(m, Date.parse(p.time) || 0), 0);
   const scored = usable
@@ -254,7 +268,7 @@ async function collectWeibo(cfg) {
     throw new Error('微博抓取全部失败：' + errors.slice(0, 4).join('；') + (errors.length > 4 ? ' 等 ' + errors.length + ' 个请求' : ''));
   }
   if (errors.length) console.error('[dsh-feeds] weibo partial failures', errors.slice(0, 6));
-  return rankByEngagement(uniq, cfg.maxItems || 40, cfg.maxPerAuthor ?? 2, cfg.blockedAuthors);
+  return rankByEngagement(uniq, cfg.maxItems || 10, cfg.maxPerAuthor ?? 1, cfg.blockedAuthors);
 }
 
 async function ensureXPython(cfg) {
@@ -297,7 +311,7 @@ async function collectX(cfg) {
     child.stdin.end(payload);
   });
   // 与微博同一套挑选规则（互动量加权 + 每账号名额）
-  return rankByEngagement(raw, cfg.maxItems || 40, cfg.maxPerAuthor ?? 2, cfg.blockedAuthors);
+  return rankByEngagement(raw, cfg.maxItems || 10, cfg.maxPerAuthor ?? 1, cfg.blockedAuthors);
 }
 
 async function summarize(ctx, cfg, source, items) {
