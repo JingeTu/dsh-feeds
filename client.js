@@ -570,9 +570,11 @@ window.__ModuleLoader__.load({
       const [digest, setDigest] = React.useState(null);
       const [cfg, setCfg] = React.useState(null);
       const [err, setErr] = React.useState('');
-      // 提问相关：sel 为已勾选的帖子下标；withSummary 表示是否也带上顶部摘要（默认带）
+      // 提问相关：sel 为已勾选的帖子下标；withSummary 表示是否也带上顶部摘要（默认不带）。
+      // 默认不勾：摘要约 6.5k 字，多数时候用户只想问选中的几条原文，
+      // 摘要想带上时再勾一下。「只问摘要」/「对整份简报提问」两个按钮不受此开关影响。
       const [sel, setSel] = React.useState(new Set());
-      const [withSummary, setWithSummary] = React.useState(true);
+      const [withSummary, setWithSummary] = React.useState(false);
       const [notice, setNotice] = React.useState(null);
       // busy 记录每个来源各自是否在抓：微博逐个请求 36 个账号 + 16 个关键词要约 1~2 分钟，
       // 不能因为切到 X 标签就让按钮恢复成「抓取」、也不能让 X 的完成把微博的进度覆盖掉。
@@ -599,7 +601,7 @@ window.__ModuleLoader__.load({
       }
       async function open(item) {
         setErr('');
-        setSel(new Set()); setWithSummary(true); setNotice(null);
+        setSel(new Set()); setWithSummary(false); setNotice(null);
         try { setDigest(await api('/digest?id=' + encodeURIComponent(item.id))); }
         catch (e) { setErr(e.message); }
       }
@@ -698,7 +700,7 @@ window.__ModuleLoader__.load({
                     onChange: () => { setWithSummary(v => !v); setNotice(null); }, 'aria-label': '选中摘要' }),
                   '简报摘要',
                   h('span', { style: { fontWeight: 400, fontSize: 12, opacity: .6 } },
-                    withSummary ? '已包含在提问中' : '未勾选 —— 本次提问不含摘要')
+                    withSummary ? '已包含在提问中' : '要一并提问请勾选（默认不含）')
                 ),
                 h('div', null, h(Markdown, { text: digest.summary }))
               ) : null,
@@ -718,7 +720,8 @@ window.__ModuleLoader__.load({
               )),
               h('div', { style: S.askBar },
                 h('span', { style: { fontSize: 13, opacity: .7, minWidth: 0 } },
-                  sel.size ? `已选 ${sel.size} 条${withSummary && hasSummary ? ' + 摘要' : ''}` : (withSummary && hasSummary ? '已含摘要，勾选帖子可叠加' : '勾选帖子可组合提问')),
+                  sel.size ? `已选 ${sel.size} 条${withSummary && hasSummary ? ' + 摘要' : ''}`
+                    : (withSummary && hasSummary ? '已含摘要，勾选帖子可叠加' : '勾选帖子可组合提问')),
                 h('span', { style: { flex: 1 } }),
                 // 只要还有可引用的东西（摘要或勾选）就能问，不设条数闸门
                 h('button', { type: 'button', style: { ...S.primary, opacity: (sel.size || (withSummary && hasSummary)) ? 1 : .5 },
