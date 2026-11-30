@@ -34,7 +34,87 @@ window.__ModuleLoader__.load({
               overflowWrap: 'anywhere', wordBreak: 'break-word', maxWidth: '100%', minWidth: 0 },
       text: { overflowWrap: 'anywhere', wordBreak: 'break-word', maxWidth: '100%' },
       link: { color: '#1d9bf0', textDecoration: 'none', wordBreak: 'break-all' },
+      askBar: { position: 'sticky', bottom: 0, display: 'flex', alignItems: 'center', gap: 8,
+                flexWrap: 'wrap', padding: '10px 4px', marginTop: 8,
+                background: 'Canvas', borderTop: '1px solid rgba(127,127,127,.3)', boxSizing: 'border-box' },
+      primary: { padding: '7px 14px', borderRadius: 8, cursor: 'pointer', fontSize: 14, fontWeight: 600,
+                 border: '1px solid rgba(127,127,127,.3)', background: '#1d9bf0', color: '#fff' },
     };
+
+    // ── 把简报内容送进对话 ───────────────────────────────────────────────────
+    // 实现说明（2026-11-30）：不自己造聊天界面，复用宿主会话。
+    //   1. ctx.uiSession.current  = 当前视图绑定的会话（mainView 保留计数>0 的那个）
+    //   2. ctx.sessions.scope(id) = 该会话的作用域 ctx
+    //   3. conversation.input.requestDraftInitialization(binding, {prompt})
+    //      = 把文本填进那个会话的输入框（不直接发送，用户还能改）
+    // requestDraftInitialization 在以下情况会拒绝，需要如实回报，不能假装成功：
+    //   'preserved' — 输入框里已有未发送的草稿，为免覆盖用户正在写的东西，不写
+    //   'blocked'   — 正在发送/正在裁决，暂时不接受
+    const ASK_QUOTE_LIMIT = 600;
+    // 一次最多引用多少条：实测 146 条的整份微博简报约 3 万字符（≈2 万 tokens），
+    // 全塞进去会直接挤爆上下文。上限之外由 UI 拦下并说明，而不是静默截断。
+    const ASK_MAX_ITEMS = 30;
+
+    /** 当前视图上的会话 id；拿不到（比如没有打开会话）返回 undefined。 */
+    function currentSessionId(ctx) {
+      try {
+        const cur = ctx.get('uiSession')?.current?.getSnapshot?.();
+        if (cur && cur.key) return cur.key;
+      } catch { /* 服务形态变化时退回下面的写法 */ }
+      try {
+        const byId = ctx.get('sessions')?.list?.getSnapshot?.()?.byId || {};
+        return Object.values(byId).find(r => (r?.retainedBy?.mainView ?? 0) > 0)?.id;
+      } catch { return undefined; }
+    }
+
+    function trimQuote(text) {
+      const s = String(text || '').replace(/\s+/g, ' ').trim();
+      return s.length > ASK_QUOTE_LIMIT ? s.slice(0, ASK_QUOTE_LIMIT) + '…' : s;
+    }
+
+    /**
+     * 拼一段引用块：标题 + 每条的作者/时间/正文/链接，最后留一行给用户写问题。
+     * 走 Markdown 引用语法，模型和渲染器都认得。
+     */
+    function buildAskPrompt(digest, items) {
+      const title = digest?.title || '简报';
+      const kind = digest?.source === 'x' ? 'X' : '微博';
+      // 标题本身通常已含平台名（"X 简报"），只在缺平台时补上，避免出现「X 简报（X 摘要）」
+      const head = '> **' + title + '**' + (title.includes(kind) ? '' : '（' + kind + '）');
+      const lines = [head];
+      items.forEach((p, i) => {
+        const when = p.time ? new Date(p.time).toLocaleString('zh-CN') : '';
+        lines.push('>');
+        lines.push('> ' + (i + 1) + '. @' + (p.author || '?') + (when ? ' · ' + when : '') + '：' + trimQuote(p.text));
+        if (p.url) lines.push('>    原文：' + p.url);
+      });
+      lines.push('');
+      lines.push(items.length > 1 ? '关于上面这几条，我想问：' : '关于上面这条，我想问：');
+      lines.push('');
+      return lines.join('\n');
+    }
+
+    /**
+     * 尝试把 prompt 送进当前会话的输入框。
+     * @returns {{ok: true, sessionId: string} | {ok: false, reason: 'no-session'|'preserved'|'blocked'|'error', message: string}}
+     */
+    function askIntoConversation(ctx, prompt) {
+      const sessions = ctx.get('sessions');
+      const conversation = ctx.get('conversation');
+      if (!sessions || !conversation) return { ok: false, reason: 'error', message: '对话服务不可用' };
+      const sessionId = currentSessionId(ctx);
+      if (!sessionId) return { ok: false, reason: 'no-session', message: '还没有打开会话' };
+      const binding = sessions.binding(sessionId);
+      if (!binding) return { ok: false, reason: 'error', message: '会话未就绪，请稍后再试' };
+      try {
+        const result = conversation.input.requestDraftInitialization(binding, { prompt });
+        if (result === 'applied') return { ok: true, sessionId };
+        if (result === 'preserved') return { ok: false, reason: 'preserved', message: '输入框里已有未发送的草稿，为免覆盖没有写入。请先发送或清空，再点一次「问」。' };
+        return { ok: false, reason: 'blocked', message: '输入框正在发送中，请稍后再试' };
+      } catch (e) {
+        return { ok: false, reason: 'error', message: '填入失败：' + (e?.message || e) };
+      }
+    }
 
     async function api(path, opts) {
       const res = await fetch(API + path, { cache: 'no-store', ...opts,
@@ -444,13 +524,16 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function FeedApp({ onClose }) {
+    function FeedApp({ onClose, ctx }) {
       const [tab, setTab] = React.useState('weibo');
       const [view, setView] = React.useState('list');
       const [list, setList] = React.useState(null);
       const [digest, setDigest] = React.useState(null);
       const [cfg, setCfg] = React.useState(null);
       const [err, setErr] = React.useState('');
+      // 提问相关：sel 是已勾选帖子的下标集合，notice 是提交后的反馈
+      const [sel, setSel] = React.useState(new Set());
+      const [notice, setNotice] = React.useState(null);
       // busy 记录每个来源各自是否在抓：微博逐个请求 36 个账号 + 16 个关键词要约 1~2 分钟，
       // 不能因为切到 X 标签就让按钮恢复成「抓取」、也不能让 X 的完成把微博的进度覆盖掉。
       const [busy, setBusy] = React.useState({ weibo: false, x: false });
@@ -476,8 +559,37 @@ window.__ModuleLoader__.load({
       }
       async function open(item) {
         setErr('');
+        setSel(new Set()); setNotice(null);
         try { setDigest(await api('/digest?id=' + encodeURIComponent(item.id))); }
         catch (e) { setErr(e.message); }
+      }
+
+      const posts = (digest?.items || []);
+      const toggleSel = (i) => {
+        const next = new Set(sel); next.has(i) ? next.delete(i) : next.add(i);
+        setSel(next); setNotice(null);
+      };
+
+      /** 把选中的条目（不选就全部）连同简报标题填入当前会话的输入框。 */
+      function ask(indices) {
+        const picked = (indices && indices.length ? indices : posts.map((_, i) => i)).slice()
+          .filter(i => posts[i] !== undefined);
+        if (!picked.length) { setNotice({ ok: false, message: '这份简报没有可引用的条目' }); return; }
+        if (picked.length > ASK_MAX_ITEMS) {
+          setNotice({ ok: false, message: `一次最多引用 ${ASK_MAX_ITEMS} 条（当前 ${picked.length} 条）。请勾选范围后重试——整份 ${posts.length} 条会占用过多上下文。` });
+          return;
+        }
+        const prompt = buildAskPrompt(digest, picked.map(i => posts[i]));
+        const res = askIntoConversation(ctx, prompt);
+        if (res.ok) {
+          // 成功：关掉面板，让用户看到输入框里的引用和待填的问题
+          setNotice(null);
+          onClose?.();
+        } else if (res.reason === 'no-session') {
+          setNotice({ ok: false, message: '还没有打开会话——先在左侧新建或选中一个会话，再回来点「提问」' });
+        } else {
+          setNotice({ ok: false, message: res.message });
+        }
       }
 
       return h('div', { style: S.overlay },
@@ -497,18 +609,36 @@ window.__ModuleLoader__.load({
           view === 'settings' ? h(Settings, { cfg, onSaved: () => api('/config').then(setCfg), onPresets: () => setView('presets') }) :
           digest ?
             h('div', null,
-              h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 } },
-                h('button', { type: 'button', style: S.small, onClick: () => setDigest(null) }, '返回列表'),
-                h('strong', null, digest.title)
+              h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' } },
+                h('button', { type: 'button', style: S.small, onClick: () => { setDigest(null); setSel(new Set()); setNotice(null); } }, '返回列表'),
+                h('strong', { style: { minWidth: 0 } }, digest.title),
+                h('span', { style: { flex: 1 } }),
+                h('button', { type: 'button', style: { ...S.small, opacity: posts.length > ASK_MAX_ITEMS ? .5 : 1 },
+                  disabled: posts.length > ASK_MAX_ITEMS || posts.length === 0,
+                  onClick: () => ask(null),
+                  title: posts.length > ASK_MAX_ITEMS
+                    ? `共 ${posts.length} 条，超过一次可引用的 ${ASK_MAX_ITEMS} 条上限，请勾选后提问`
+                    : '把这整份简报引用进对话，然后提问' }, '对整份简报提问')
               ),
+              notice ? h('p', { style: { color: 'tomato', fontSize: 13, margin: '4px 0' } }, notice.message) : null,
               digest.summary ? h(Markdown, { text: digest.summary }) : null,
-              (digest.items || []).map((p, i) => h('div', { key: i, style: S.post },
+              (digest.items || []).map((p, i) => h('div', { key: i, style: { ...S.post, ...(sel.has(i) ? { background: 'rgba(29,155,240,.08)', borderRadius: 8, paddingLeft: 8, paddingRight: 8 } : {}) } },
                 h('div', { style: S.text }, p.text),
-                h('div', { style: { ...S.meta, ...S.text } },
+                h('div', { style: { ...S.meta, ...S.text, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                  h('input', { type: 'checkbox', checked: sel.has(i), onChange: () => toggleSel(i), style: { flex: '0 0 auto', margin: 0 }, 'aria-label': '选中这条' }),
                   h('a', { href: p.url, target: '_blank', rel: 'noopener noreferrer', style: S.link }, '@' + p.author),
-                  ' · ' + new Date(p.time).toLocaleString()
+                  h('span', { style: { minWidth: 0 } }, '· ' + new Date(p.time).toLocaleString()),
+                  h('span', { style: { flex: 1 } }),
+                  h('button', { type: 'button', style: S.small, onClick: () => ask([i]), title: '把这条引用进对话，然后提问' }, '问')
                 )
-              ))
+              )),
+              h('div', { style: S.askBar },
+                h('span', { style: { fontSize: 13, opacity: .7 } },
+                  sel.size ? `已选 ${sel.size} 条` + (sel.size > ASK_MAX_ITEMS ? `（上限 ${ASK_MAX_ITEMS}）` : '') : '勾选帖子可组合提问'),
+                h('span', { style: { flex: 1 } }),
+                h('button', { type: 'button', style: { ...S.primary, opacity: sel.size ? 1 : .5 }, disabled: !sel.size,
+                  onClick: () => ask([...sel]) }, '对选中提问')
+              )
             ) :
           (list ? list.map(it => h('button', { key: it.id, type: 'button', style: S.item, onClick: () => open(it) },
             h('div', { style: { fontWeight: 600 } }, it.title),
@@ -518,18 +648,20 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function Entry() {
+    function Entry({ ctx }) {
       const [open, setOpen] = React.useState(false);
-      return open ? h(FeedApp, { onClose: () => setOpen(false) })
+      return open ? h(FeedApp, { onClose: () => setOpen(false), ctx })
         : h('button', { type: 'button', onClick: () => setOpen(true), style: { ...S.small, margin: '6px 10px' } }, '简报');
     }
 
     return {
-      inject: ['slots'],
+      // uiSession/sessions/conversation 用于「提问」把简报引用进当前会话；
+      // 这三者都是宿主公开服务，缺任何一个插件整体不加载，比运行时静默失败好排查。
+      inject: ['slots', 'sessions', 'conversation', 'uiSession'],
       apply(ctx) {
         ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
           name: 'sidebar.footer.action', id: 'dsh-feeds', order: 10,
-        }, Entry));
+        }, (props) => h(Entry, { ...props, ctx })));
       },
     };
   },

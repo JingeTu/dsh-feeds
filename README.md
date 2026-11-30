@@ -49,6 +49,23 @@ The panel opens an account picker with preset groups (media / auto / robot / peo
 
 Use the panel's **抓取** button to collect immediately. When the configured schedule times (server local time) are reached, the plugin collects and summarizes automatically.
 
+## Asking about a digest
+
+You do not get a separate chat box: the panel hands the digest to **the session you already have open**, so the question carries your conversation history, the session's model, and its tools.
+
+- Each post has a **问** button: it quotes that one post into a Markdown blockquote and leaves the caret on a `关于上面这条，我想问：` line.
+- Each post has a checkbox; the sticky bar at the bottom asks about everything you ticked at once.
+- **对整份简报提问** quotes the whole digest — only offered when it fits under the per-ask limit.
+
+The text is written into the current session's composer as a **draft**, not sent: you add your question and press Enter yourself. The panel then closes so you can see it. If the composer already holds an unsent draft, nothing is overwritten and the panel says so.
+
+Guards:
+
+- `ASK_QUOTE_LIMIT` (600 chars) truncates any single post.
+- `ASK_MAX_ITEMS` (30) caps one ask — a full Weibo digest can run to 146 posts / ~20k tokens, which would swamp the context. Rather than silently dropping posts, the panel refuses and asks you to narrow the selection.
+
+Requires the host's `uiSession`, `sessions`, and `conversation` client services.
+
 ## Status
 
 - Node Weibo collector: working
@@ -56,6 +73,7 @@ Use the panel's **抓取** button to collect immediately. When the configured sc
 - Native React list/detail UI: working
 - LLM summarization through DSH's current model: working
 - Scheduled runs at the configured times: working
+- Ask-about-digest into the current session: working
 
 ## License
 
