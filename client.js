@@ -60,9 +60,10 @@ window.__ModuleLoader__.load({
     //   'preserved' — 输入框里已有未发送的草稿，为免覆盖用户正在写的东西，不写
     //   'blocked'   — 正在发送/正在裁决，暂时不接受
     const ASK_QUOTE_LIMIT = 600;
-    // 一次最多引用多少条：实测 146 条的整份微博简报约 3 万字符（≈2 万 tokens），
-    // 全塞进去会直接挤爆上下文。上限之外由 UI 拦下并说明，而不是静默截断。
-    const ASK_MAX_ITEMS = 30;
+    // 不再按「条数」设硬闸门（微博简报常有一百多条，那样按钮几乎永远点不了）。
+    // 改成按字符总量控制：摘要约 6500 字本身就值得问，而 146 条原文要 3 万字符。
+    // 超标不再禁用按钮，而是只在提示里说明规模，让用户自己判断——按钮永远可点。
+    const ASK_SOFT_CHARS = 24000;
 
     /** 当前视图上的会话 id；拿不到（比如没有打开会话）返回 undefined。 */
     function currentSessionId(ctx) {
@@ -82,23 +83,43 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 拼一段引用块：标题 + 每条的作者/时间/正文/链接，最后留一行给用户写问题。
-     * 走 Markdown 引用语法，模型和渲染器都认得。
+     * 拼引用块：标题 +（可选）LLM 摘要 +（可选）帖子，最后留一行写问题。
+     * 摘要不做行内压缩，保留它原有的 Markdown 结构（##/- 列表），可读性重要得多。
+     * @param {object} digest
+     * @param {object[]} items 选中的帖子
+     * @param {boolean} includeSummary 是否带上顶部摘要
      */
-    function buildAskPrompt(digest, items) {
+    function buildAskPrompt(digest, items, includeSummary) {
       const title = digest?.title || '简报';
       const kind = digest?.source === 'x' ? 'X' : '微博';
       // 标题本身通常已含平台名（"X 简报"），只在缺平台时补上，避免出现「X 简报（X 摘要）」
       const head = '> **' + title + '**' + (title.includes(kind) ? '' : '（' + kind + '）');
       const lines = [head];
-      items.forEach((p, i) => {
-        const when = p.time ? new Date(p.time).toLocaleString('zh-CN') : '';
+
+      const summary = String(digest?.summary || '').trim();
+      if (includeSummary && summary) {
         lines.push('>');
-        lines.push('> ' + (i + 1) + '. @' + (p.author || '?') + (when ? ' · ' + when : '') + '：' + trimQuote(p.text));
-        if (p.url) lines.push('>    原文：' + p.url);
-      });
+        lines.push('> 【简报摘要】');
+        // 逐行加 > 前缀，保持摘要原有的换行与列表结构
+        summary.split('\n').forEach(l => lines.push(l.trim() === '' ? '>' : '> ' + l));
+      }
+
+      if (items.length) {
+        lines.push('>');
+        lines.push('> 【原文 ' + items.length + ' 条】');
+        items.forEach((p, i) => {
+          const when = p.time ? new Date(p.time).toLocaleString('zh-CN') : '';
+          lines.push('>');
+          lines.push('> ' + (i + 1) + '. @' + (p.author || '?') + (when ? ' · ' + when : '') + '：' + trimQuote(p.text));
+          if (p.url) lines.push('>    原文：' + p.url);
+        });
+      }
+
+      const what = includeSummary && summary && items.length ? '上面的摘要和原文'
+        : includeSummary && summary ? '上面的摘要'
+        : items.length > 1 ? '上面这几条原文' : '上面这条原文';
       lines.push('');
-      lines.push(items.length > 1 ? '关于上面这几条，我想问：' : '关于上面这条，我想问：');
+      lines.push('关于' + what + '，我想问：');
       lines.push('');
       return lines.join('\n');
     }
@@ -540,8 +561,9 @@ window.__ModuleLoader__.load({
       const [digest, setDigest] = React.useState(null);
       const [cfg, setCfg] = React.useState(null);
       const [err, setErr] = React.useState('');
-      // 提问相关：sel 是已勾选帖子的下标集合，notice 是提交后的反馈
+      // 提问相关：sel 为已勾选的帖子下标；withSummary 表示是否也带上顶部摘要（默认带）
       const [sel, setSel] = React.useState(new Set());
+      const [withSummary, setWithSummary] = React.useState(true);
       const [notice, setNotice] = React.useState(null);
       // busy 记录每个来源各自是否在抓：微博逐个请求 36 个账号 + 16 个关键词要约 1~2 分钟，
       // 不能因为切到 X 标签就让按钮恢复成「抓取」、也不能让 X 的完成把微博的进度覆盖掉。
@@ -568,27 +590,34 @@ window.__ModuleLoader__.load({
       }
       async function open(item) {
         setErr('');
-        setSel(new Set()); setNotice(null);
+        setSel(new Set()); setWithSummary(true); setNotice(null);
         try { setDigest(await api('/digest?id=' + encodeURIComponent(item.id))); }
         catch (e) { setErr(e.message); }
       }
 
       const posts = (digest?.items || []);
+      const hasSummary = String(digest?.summary || '').trim() !== '';
       const toggleSel = (i) => {
         const next = new Set(sel); next.has(i) ? next.delete(i) : next.add(i);
         setSel(next); setNotice(null);
       };
 
-      /** 把选中的条目（不选就全部）连同简报标题填入当前会话的输入框。 */
-      function ask(indices) {
-        const picked = (indices && indices.length ? indices : posts.map((_, i) => i)).slice()
-          .filter(i => posts[i] !== undefined);
-        if (!picked.length) { setNotice({ ok: false, message: '这份简报没有可引用的条目' }); return; }
-        if (picked.length > ASK_MAX_ITEMS) {
-          setNotice({ ok: false, message: `一次最多引用 ${ASK_MAX_ITEMS} 条（当前 ${picked.length} 条）。请勾选范围后重试——整份 ${posts.length} 条会占用过多上下文。` });
+      /**
+       * 把内容填入当前会话的输入框。
+       * mode: 'summary' 只发摘要｜'all' 摘要+全部原文｜'sel' 摘要(按勾选)+选中原文
+       */
+      function ask(mode, indices) {
+        const includeSummary = mode === 'summary' ? true : (mode === 'all' ? true : withSummary);
+        let picked;
+        if (mode === 'summary') picked = [];
+        else if (mode === 'all') picked = posts.map((_, i) => i);
+        else picked = (indices || []).slice().filter(i => posts[i] !== undefined);
+
+        if (!picked.length && !(includeSummary && hasSummary)) {
+          setNotice({ ok: false, message: '没有可引用的内容——请勾选帖子，或打开「含摘要」' });
           return;
         }
-        const prompt = buildAskPrompt(digest, picked.map(i => posts[i]));
+        const prompt = buildAskPrompt(digest, picked.map(i => posts[i]), includeSummary);
         const res = askIntoConversation(ctx, prompt);
         if (res.ok) {
           // 成功：关掉面板，让用户看到输入框里的引用和待填的问题
@@ -599,6 +628,19 @@ window.__ModuleLoader__.load({
         } else {
           setNotice({ ok: false, message: res.message });
         }
+      }
+
+      /** 估算当前选择会占多少字符，用于提示规模（不拦截，只告知）。 */
+      function askSizeHint() {
+        const n = sel.size;
+        const summaryLen = withSummary && hasSummary ? String(digest?.summary || '').length : 0;
+        const itemsLen = [...sel].reduce((sum, i) => sum + Math.min(String(posts[i]?.text || '').length, ASK_QUOTE_LIMIT) + 80, 0);
+        const total = summaryLen + itemsLen;
+        if (!total) return '';
+        const parts = [];
+        if (summaryLen) parts.push('摘要');
+        if (n) parts.push(`${n} 条原文`);
+        return `${parts.join(' + ')} · 约 ${Math.round(total / 1000)}k 字符` + (total > ASK_SOFT_CHARS ? '（较长）' : '');
       }
 
       return h('div', { style: S.overlay },
@@ -625,15 +667,25 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', style: S.small, onClick: () => { setDigest(null); setSel(new Set()); setNotice(null); } }, '返回列表'),
                 h('strong', { style: { minWidth: 0 } }, digest.title),
                 h('span', { style: { flex: 1 } }),
-                h('button', { type: 'button', style: { ...S.small, opacity: posts.length > ASK_MAX_ITEMS ? .5 : 1 },
-                  disabled: posts.length > ASK_MAX_ITEMS || posts.length === 0,
-                  onClick: () => ask(null),
-                  title: posts.length > ASK_MAX_ITEMS
-                    ? `共 ${posts.length} 条，超过一次可引用的 ${ASK_MAX_ITEMS} 条上限，请勾选后提问`
-                    : '把这整份简报引用进对话，然后提问' }, '对整份简报提问')
+                // 不再因条数禁用：整份提问就是「摘要 + 全部原文」，由用户自己决定
+                h('button', { type: 'button', style: S.small, onClick: () => ask('all'),
+                  title: `引用摘要 + 全部 ${posts.length} 条原文` }, '对整份简报提问'),
+                hasSummary ? h('button', { type: 'button', style: S.small, onClick: () => ask('summary'),
+                  title: '只引用顶部摘要（最省上下文）' }, '只问摘要') : null
               ),
               notice ? h('p', { style: { color: 'tomato', fontSize: 13, margin: '4px 0' } }, notice.message) : null,
-              digest.summary ? h(Markdown, { text: digest.summary }) : null,
+              // 摘要本身是一个可选的提问对象：勾选框跟它的标题放在一起，
+              // 让「这段整理过的内容也能选中」这件事一目了然。
+              hasSummary ? h('div', { style: { margin: '10px 0 4px', padding: '8px 10px', borderRadius: 8,
+                border: '1px solid rgba(29,155,240,.35)', background: withSummary ? 'rgba(29,155,240,.06)' : 'transparent' } },
+                h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer',
+                  fontSize: 13, fontWeight: 600, marginBottom: 6 } },
+                  h('input', { type: 'checkbox', checked: withSummary, style: { flex: '0 0 auto', margin: 0 },
+                    onChange: () => { setWithSummary(v => !v); setNotice(null); }, 'aria-label': '选中摘要' }),
+                  '简报摘要（可一并提问）'
+                ),
+                h('div', { style: { opacity: withSummary ? 1 : .45 } }, h(Markdown, { text: digest.summary }))
+              ) : null,
               (digest.items || []).map((p, i) => h('div', { key: i, style: { ...S.post, ...(sel.has(i) ? { background: 'rgba(29,155,240,.08)', borderRadius: 8, paddingLeft: 8, paddingRight: 8 } : {}) } },
                 h('div', { style: S.text }, p.text),
                 h('div', { style: { ...S.meta, ...S.text, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
@@ -641,17 +693,19 @@ window.__ModuleLoader__.load({
                   h('a', { href: p.url, target: '_blank', rel: 'noopener noreferrer', style: S.link }, '@' + p.author),
                   h('span', { style: { minWidth: 0 } }, '· ' + new Date(p.time).toLocaleString()),
                   h('span', { style: { flex: 1 } }),
-                  h('button', { type: 'button', style: S.small, onClick: () => ask([i]), title: '把这条引用进对话，然后提问' }, '问')
+                  h('button', { type: 'button', style: S.small, onClick: () => ask('sel', [i]), title: '把这条引用进对话，然后提问' }, '问')
                 )
               )),
-              ),
               h('div', { style: S.askBar },
-                h('span', { style: { fontSize: 13, opacity: .7 } },
-                  sel.size ? `已选 ${sel.size} 条` + (sel.size > ASK_MAX_ITEMS ? `（上限 ${ASK_MAX_ITEMS}）` : '') : '勾选帖子可组合提问'),
+                h('span', { style: { fontSize: 13, opacity: .7, minWidth: 0 } },
+                  sel.size ? `已选 ${sel.size} 条${withSummary && hasSummary ? ' + 摘要' : ''}` : (withSummary && hasSummary ? '已含摘要，勾选帖子可叠加' : '勾选帖子可组合提问')),
                 h('span', { style: { flex: 1 } }),
-                h('button', { type: 'button', style: { ...S.primary, opacity: sel.size ? 1 : .5 }, disabled: !sel.size,
-                  onClick: () => ask([...sel]) }, '对选中提问')
+                // 只要还有可引用的东西（摘要或勾选）就能问，不设条数闸门
+                h('button', { type: 'button', style: { ...S.primary, opacity: (sel.size || (withSummary && hasSummary)) ? 1 : .5 },
+                  disabled: !sel.size && !(withSummary && hasSummary),
+                  title: askSizeHint(), onClick: () => ask('sel', [...sel]) }, '提问')
               )
+            ),
             ) :
           (list ? list.map(it => h('button', { key: it.id, type: 'button', style: S.item, onClick: () => open(it) },
             h('div', { style: { fontWeight: 600 } }, it.title),
