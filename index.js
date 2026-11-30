@@ -20,7 +20,14 @@ const DEFAULT_CONFIG = {
   x: { cookies: '', accounts: [], keywords: [], python: '', proxy: '' },
   llm: { provider: '', model: '' },
   schedule: { times: ['12:00', '18:00'] },
-  maxItems: 160,
+  maxItems: 40,
+  // 单个账号最多贡献几条，防止大号刷屏（实测不设限时华为一家占了 7/40）
+  maxPerAuthor: 2,
+  // 屏蔽的账号：直接不进简报。默认拦掉已知的股市喊单号——实测 wu2198 两条
+  // 无信息量的喊单占掉了入选内容 70% 的点赞权重，会把真正的产业新闻挤出去。
+  // 只按「账号」屏蔽，不按文本关键词过滤：试过 /净流入|涨停|估值/ 这类正则，
+  // 会把「AI 再破黎曼猜想」「三星人形机器人」这类正常新闻一起误杀。
+  blockedAuthors: ['wu2198', '南山玩转债', '玉麒麟闯大A', '财师爷'],
   retentionDays: 7,
 };
 
@@ -58,7 +65,9 @@ function mergeSecrets(incoming, current) {
   }
   if (incoming?.llm) next.llm = { ...next.llm, ...incoming.llm };
   if (incoming?.schedule?.times) next.schedule.times = incoming.schedule.times;
-  if (incoming?.maxItems) next.maxItems = incoming.maxItems;
+  if (incoming?.maxItems) next.maxItems = Number(incoming.maxItems);
+  if (incoming?.maxPerAuthor) next.maxPerAuthor = Number(incoming.maxPerAuthor);
+  if (Array.isArray(incoming?.blockedAuthors)) next.blockedAuthors = incoming.blockedAuthors.map(x => String(x).trim()).filter(Boolean);
   if (incoming?.retentionDays !== undefined) next.retentionDays = Number(incoming.retentionDays);
   return next;
 }
@@ -109,6 +118,10 @@ async function weiboGet(params, cookies) {
   return res.json();
 }
 
+// 时间窗口：只收最近 12 小时。原来 26 小时会把跨夜的旧内容一起堆进来，
+// 配合每天 5 个时间点（8/12/16/21/23），12 小时足以覆盖且不会重叠堆积。
+const WEIBO_WINDOW_MS = 12 * 3600000;
+
 function weiboPosts(cards, now) {
   const out = [];
   const visit = (card) => {
@@ -116,7 +129,7 @@ function weiboPosts(cards, now) {
     if (mb) {
       const text = cleanText(mb.text);
       const dt = parseWeiboTime(mb.created_at, now);
-      if (text.length >= 15 && dt && now - dt <= 26 * 3600000) {
+      if (text.length >= 15 && dt && now - dt <= WEIBO_WINDOW_MS) {
         out.push({
           id: String(mb.id),
           author: mb.user?.screen_name || '',
@@ -124,6 +137,8 @@ function weiboPosts(cards, now) {
           url: 'https://m.weibo.cn/detail/' + mb.id,
           time: dt.toISOString(),
           likes: Number(mb.attitudes_count || 0),
+          comments: Number(mb.comments_count || 0),
+          reposts: Number(mb.reposts_count || 0),
         });
       }
     }
@@ -131,6 +146,81 @@ function weiboPosts(cards, now) {
   };
   for (const card of cards || []) visit(card);
   return out;
+}
+
+// 按互动量挑选要进简报的内容。
+//
+// 几个刻意的设计：
+// 1. 用 log 压缩互动量再排序。原始点赞数极度倾斜（实测中位数 7、最高 6244），
+//    直接比大小等于让少数几条爆款垄断全部名额。
+// 2. 转发/评论权重高于点赞。点赞常是顺手点的，转发评论更接近「值得看」。
+//    X 侧只有 likeCount，缺的字段按 0 处理，不影响排序逻辑。
+// 3. 每账号名额上限：不设的话单个大号能占掉一大半（实测华为一家占 7/40）。
+//    名额满了的条目不是丢掉，而是留作候选——首位名额没选满时回头补。
+// 4. 时间做微弱加权，让同等互动下新的优先，但不足以压过互动差异。
+//
+// 关于内容质量的说明（重要）：
+// 试过用「信息密度」启发式（数字/型号/长度）给文本降权，实测无效——
+// 炒股喊单「龙头从404.03到835.6涨了一倍多」数字密度极高反而拿满分。
+// 文本启发式容易误伤，已放弃。真正的干扰源是特定领域账号（股市黑嘴），
+// 按账号屏蔽（cfg.blockedAuthors）才是可靠做法，也便于用户自己调整。
+function engagementScore(p, newestMs) {
+  const likes = Math.log1p(Number(p.likes || 0));
+  const comments = Math.log1p(Number(p.comments || 0));
+  const reposts = Math.log1p(Number(p.reposts || 0));
+  const base = likes + 1.2 * comments + 1.5 * reposts;
+  // 越新越高，最多加 0.35（约相当于 log 空间里的微弱优势）
+  const ageHours = newestMs > 0 && p.time ? Math.max(0, (newestMs - Date.parse(p.time)) / 3600000) : 0;
+  const recency = 0.35 * Math.exp(-ageHours / 6);
+  return base + recency;
+}
+
+/** 账号是否在屏蔽名单里（忽略大小写与首尾 @）。 */
+function isBlocked(author, blocked) {
+  if (!blocked || !blocked.length) return false;
+  const a = String(author || '').replace(/^@/, '').trim().toLowerCase();
+  return blocked.some(b => String(b || '').replace(/^@/, '').trim().toLowerCase() === a);
+}
+
+/**
+ * 按互动量加权、带每账号名额上限地选出 limit 条，结果按时间倒序返回（简报仍按时间读）。
+ * @param {object[]} posts 已去重的帖子（含 likes/comments/reposts/time）
+ * @param {number} limit 最多多少条
+ * @param {number} maxPerAuthor 每账号最多几条
+ */
+function rankByEngagement(posts, limit, maxPerAuthor, blockedAuthors) {
+  if (!Array.isArray(posts) || posts.length === 0) return [];
+  const usable = Array.isArray(blockedAuthors) && blockedAuthors.length
+    ? posts.filter(p => !isBlocked(p.author, blockedAuthors))
+    : posts;
+  if (usable.length === 0) return [];
+  const newestMs = usable.reduce((m, p) => Math.max(m, Date.parse(p.time) || 0), 0);
+  const scored = usable
+    .map(p => ({ p, score: engagementScore(p, newestMs) }))
+    .sort((a, b) => b.score - a.score);
+
+  const picked = [];
+  const perAuthor = new Map();
+  const overflow = [];
+  const cap = Math.max(1, Number(maxPerAuthor) || 1);
+
+  for (const entry of scored) {
+    if (picked.length >= limit) break;
+    const author = entry.p.author || '';
+    const used = perAuthor.get(author) || 0;
+    if (used >= cap) { overflow.push(entry); continue; }
+    perAuthor.set(author, used + 1);
+    picked.push(entry.p);
+  }
+
+  // 账号太集中导致没选满时，用超额的最高分补上，避免简报比预期短
+  for (const entry of overflow) {
+    if (picked.length >= limit) break;
+    picked.push(entry.p);
+  }
+
+  picked.sort((a, b) => String(b.time || '').localeCompare(String(a.time || '')));
+  return picked;
 }
 
 // 微博抓取：逐个账号/关键词请求，失败必须冒泡到 /run，否则界面只显示 “0 条” 看不出原因。
@@ -164,7 +254,7 @@ async function collectWeibo(cfg) {
     throw new Error('微博抓取全部失败：' + errors.slice(0, 4).join('；') + (errors.length > 4 ? ' 等 ' + errors.length + ' 个请求' : ''));
   }
   if (errors.length) console.error('[dsh-feeds] weibo partial failures', errors.slice(0, 6));
-  return uniq.slice(0, cfg.maxItems || 160);
+  return rankByEngagement(uniq, cfg.maxItems || 40, cfg.maxPerAuthor ?? 2, cfg.blockedAuthors);
 }
 
 async function ensureXPython(cfg) {
@@ -191,10 +281,9 @@ async function collectX(cfg) {
     accounts: cfg.x.accounts,
     keywords: cfg.x.keywords,
     limit: 20,
-    maxItems: cfg.maxItems || 160,
     proxy: cfg.x.proxy || '',
   });
-  return await new Promise((resolve, reject) => {
+  const raw = await new Promise((resolve, reject) => {
     const child = spawn(python, [script], { stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '', err = '';
     child.stdout.on('data', d => { out += d; });
@@ -207,6 +296,8 @@ async function collectX(cfg) {
     });
     child.stdin.end(payload);
   });
+  // 与微博同一套挑选规则（互动量加权 + 每账号名额）
+  return rankByEngagement(raw, cfg.maxItems || 40, cfg.maxPerAuthor ?? 2, cfg.blockedAuthors);
 }
 
 async function summarize(ctx, cfg, source, items) {

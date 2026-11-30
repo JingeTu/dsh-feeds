@@ -503,6 +503,9 @@ window.__ModuleLoader__.load({
           xKeywords: (cfg.x.keywords || []).join('\n'),
           xProxy: cfg.x.proxy || '',
           retentionDays: String(cfg.retentionDays ?? 7),
+          maxItems: String(cfg.maxItems ?? 40),
+          maxPerAuthor: String(cfg.maxPerAuthor ?? 2),
+          blockedAuthors: (cfg.blockedAuthors || []).join('\n'),
           provider: cfg.llm.provider || '',
           model: cfg.llm.model || '',
           times: (cfg.schedule.times || []).join(', '),
@@ -520,6 +523,9 @@ window.__ModuleLoader__.load({
             llm: { provider: form.provider.trim(), model: form.model.trim() },
             schedule: { times: form.times.split(',').map(x => x.trim()).filter(Boolean) },
             retentionDays: Number(form.retentionDays || 0),
+            maxItems: Number(form.maxItems || 40),
+            maxPerAuthor: Number(form.maxPerAuthor || 2),
+            blockedAuthors: lines(form.blockedAuthors),
           }) });
           setMsg('已保存');
           onSaved?.();
@@ -545,6 +551,9 @@ window.__ModuleLoader__.load({
         field('LLM provider', 'provider', 'opencode-go'),
         field('LLM model', 'model', 'deepseek-v4.1-flash'),
         field('每日抓取时间（逗号分隔）', 'times', '12:00, 18:00'),
+        field('每份简报条数', 'maxItems', '40'),
+        field('每账号最多条数', 'maxPerAuthor', '2'),
+        field('屏蔽账号（每行一个，忽略 @）', 'blockedAuthors', 'wu2198', true),
         field('保留天数（0 = 不限）', 'retentionDays', '7'),
         h('div', { style: { display: 'flex', gap: 10, alignItems: 'center', marginTop: 8 } },
           h('button', { type: 'button', style: S.small, onClick: save }, '保存设置'),

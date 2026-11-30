@@ -47,7 +47,9 @@ async def main():
             print("account failed: %s" % exc, file=sys.stderr)
 
     out.sort(key=lambda x: x["time"], reverse=True)
-    json.dump(out[: int(cfg.get("maxItems", 160))], sys.stdout, ensure_ascii=False)
+    # 不在 Python 侧截断：条数与排序统一交给 index.js 的 rankByEngagement，
+    # 微博和 X 用同一套规则，避免两边行为不一致。
+    json.dump(out, sys.stdout, ensure_ascii=False)
 
 
 if __name__ == "__main__":

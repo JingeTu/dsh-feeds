@@ -31,6 +31,18 @@ Add that URL to DSH's plugin market index settings.
 
 The panel opens an account picker with preset groups (media / auto / robot / people for Weibo, and representative X accounts), plus keyword checklists. Users can also type UIDs/handles manually in Settings.
 
+## What makes it into a digest
+
+Not everything collected is kept. Each digest is trimmed to `maxItems` (default **40**) by
+
+1. **engagement** — log-compressed likes/reposts/comments (reposts and comments weigh more than likes, since a like is often reflexive),
+2. **a per-account cap** (`maxPerAuthor`, default **2**) — otherwise one loud account takes most of the slots,
+3. **a small recency bonus** — new wins among otherwise-equal posts, but never beats a real engagement gap.
+
+The result is re-sorted by time so the digest still reads chronologically. Weibo keeps a **12-hour** collection window; X has no client-side window (twscrape returns recent tweets).
+
+`blockedAuthors` skips specific accounts outright. It exists because pure engagement ranking hands the top slots to whatever gets the most likes — a stock-pumping account's two empty posts ("表现出色！") carried 70% of the like weight in a measured run. Blocking is by **account**, deliberately not by text keywords: a `/净流入|涨停|估值/` filter also killed real news ("AI 再破黎曼猜想", "三星人形机器人"). Set it in Settings, one handle per line, `@` optional.
+
 ## Retention
 
 `retentionDays` defaults to **7** days; set it to `0` to keep every digest forever.
