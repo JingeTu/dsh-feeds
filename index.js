@@ -1,9 +1,10 @@
-import { mkdir, readFile, writeFile, readdir, stat, unlink } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, readdir, stat, unlink, open } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { linkifySummary } from './linkify.js';
 
 const API = '/dsh-feeds/api';
 
@@ -132,27 +133,37 @@ function weiboPosts(cards, now) {
   return out;
 }
 
+// 微博抓取：逐个账号/关键词请求，失败必须冒泡到 /run，否则界面只显示 “0 条” 看不出原因。
 async function collectWeibo(cfg) {
   if (!cfg.weibo.cookies) throw new Error('请先在设置里填写微博 cookie');
+  const accounts = (cfg.weibo.accounts || []).map(s => String(s).trim()).filter(Boolean);
+  const keywords = (cfg.weibo.keywords || []).map(s => String(s).trim()).filter(Boolean);
+  if (!accounts.length && !keywords.length) throw new Error('微博没有配置任何账号或关键词，请先在「设置 / 预设账号」里选择');
   const now = new Date();
   const posts = [];
-  for (const uid of cfg.weibo.accounts) {
+  const errors = [];
+  for (const uid of accounts) {
     try {
       const data = await weiboGet({ type: 'uid', value: uid, containerid: '107603' + uid }, cfg.weibo.cookies);
       posts.push(...weiboPosts(data?.data?.cards, now));
-    } catch (e) { /* keep going */ }
-    await new Promise(r => setTimeout(r, 2000));
+    } catch (e) { errors.push('账号 ' + uid + '：' + String(e?.message || e)); }
+    await new Promise(r => setTimeout(r, 1500));
   }
-  for (const kw of cfg.weibo.keywords) {
+  for (const kw of keywords) {
     try {
+      // 搜索只取第一页：带 page 参数翻页时 m.weibo.cn 返回 ok:0，可以直接省略。
       const data = await weiboGet({ containerid: '100103type=1&q=' + kw, page_type: 'searchall' }, cfg.weibo.cookies);
       posts.push(...weiboPosts(data?.data?.cards, now));
-    } catch (e) { /* keep going */ }
-    await new Promise(r => setTimeout(r, 2000));
+    } catch (e) { errors.push('关键词「' + kw + '」：' + String(e?.message || e)); }
+    await new Promise(r => setTimeout(r, 1500));
   }
   const seen = new Set();
   const uniq = posts.filter(p => !seen.has(p.id) && seen.add(p.id));
   uniq.sort((a, b) => b.time.localeCompare(a.time));
+  if (!posts.length && errors.length) {
+    throw new Error('微博抓取全部失败：' + errors.slice(0, 4).join('；') + (errors.length > 4 ? ' 等 ' + errors.length + ' 个请求' : ''));
+  }
+  if (errors.length) console.error('[dsh-feeds] weibo partial failures', errors.slice(0, 6));
   return uniq.slice(0, cfg.maxItems || 160);
 }
 
@@ -203,7 +214,7 @@ async function summarize(ctx, cfg, source, items) {
   if (!provider || !model || !items.length) return '';
   const label = source === 'x' ? 'X' : '微博';
   const body = items.map((p, i) => (i + 1) + '. @' + p.author + ' ' + p.text.slice(0, 240) + ' ' + p.url).join("\n");
-  const prompt = "以下是最近抓取的" + label + "条目。请去重合并同一事件，输出四段：## 技术、## 产品、## 产业、## 海外。每条以 “- **短标题**：摘要（来源）” 格式，保留公司、数字、时间；不要编造。\n\n" + body;
+  const prompt = "以下是最近抓取的" + label + "条目。请去重合并同一事件，输出四段：## 技术、## 产品、## 产业、## 海外。每条以 “- **短标题**：摘要（来源）” 格式，保留公司、数字、时间；来源必须写成 Markdown 链接 [@用户名](原文URL)，URL 只能使用输入条目中给出的 url，不要只写 @用户名，不要编造链接。\n\n" + body;
   const messages = [
     { role: 'system', content: [{ type: 'text', text: '你是中文信息编辑。只输出 Markdown，不要解释。' }] },
     { role: 'user', content: [{ type: 'text', text: prompt }] },
@@ -214,7 +225,7 @@ async function summarize(ctx, cfg, source, items) {
     if (typeof chunk?.text === 'string' && (chunk.type === 'text-delta' || chunk.type === 'text')) text += chunk.text;
     else if (typeof chunk?.delta === 'string' && chunk.type === 'text-delta') text += chunk.delta;
   }
-  return text.trim();
+  return linkifySummary(text.trim(), items);
 }
 
 async function pruneDigests(source, days) {
@@ -272,6 +283,58 @@ async function readDigest(id) {
   return JSON.parse(await readFile(path.join(digestDir(), id + '.json'), 'utf8'));
 }
 
+// 同一来源在 DEDUPE_WINDOW_MS 内只允许抓一次。
+// dsh-feeds 可能同时被多个 profile 加载（web 3081 + feedsdev 3082），每个进程各有定时器，
+// 到点会各抓一遍，所以用磁盘文件跨进程协调，手动点「抓取」也受同一窗口约束：
+//   <source>.running  运行锁（O_EXCL 创建），表示此刻有进程正在抓；
+//   <source>.last     最近一次成功抓取的记录 { at, id }，用于 10 分钟窗口。
+// 两个文件分开，完成写 last 再删 running，不会互相覆盖。
+const DEDUPE_WINDOW_MS = 10 * 60 * 1000;
+// 一次正常抓取最长约 3 分钟；运行锁超过这个时间还在，视为上次进程被杀留下的。
+const STALE_LOCK_MS = 5 * 60 * 1000;
+function runningPath(source) { return path.join(dataDir(), source + '.running'); }
+function lastPath(source) { return path.join(dataDir(), source + '.last'); }
+
+async function readJsonFile(fp) {
+  try {
+    const st = JSON.parse(await readFile(fp, 'utf8'));
+    return st && typeof st.at === 'number' ? st : null;
+  } catch { return null; }
+}
+
+function skipRun(source, last) {
+  return { ok: false, skipped: true, lastAt: last ? new Date(last.at).toISOString() : null, lastId: last?.id || null };
+}
+
+async function acquireRun(source, { force = false } = {}) {
+  await mkdir(dataDir(), { recursive: true, mode: 0o700 });
+  const now = Date.now();
+  const last = await readJsonFile(lastPath(source));
+  if (!force && last?.id && now - last.at < DEDUPE_WINDOW_MS) return skipRun(source, last);
+
+  const fp = runningPath(source);
+  let handle;
+  try {
+    handle = await open(fp, 'wx');
+  } catch (e) {
+    if (e?.code !== 'EEXIST') throw e;
+    const st = await stat(fp).catch(() => null);
+    const age = st ? now - st.mtimeMs : Infinity;
+    if (!force && age < STALE_LOCK_MS) return skipRun(source, last); // 另一个进程正在抓
+    // 残留的运行锁：直接接管。
+    await writeFile(fp, JSON.stringify({ at: now }));
+    return { ok: true, release: () => unlink(fp).catch(() => {}) };
+  }
+  try {
+    await handle.writeFile(JSON.stringify({ at: now }));
+  } finally { await handle.close(); }
+  return { ok: true, release: () => unlink(fp).catch(() => {}) };
+}
+
+async function recordRun(source, id) {
+  await writeFile(lastPath(source), JSON.stringify({ at: Date.now(), id }), { mode: 0o600 }).catch(() => {});
+}
+
 async function readJson(req) {
   const chunks = [];
   for await (const c of req) chunks.push(c);
@@ -310,13 +373,25 @@ export function apply(ctx) {
           return send(res, 200, await readDigest(url.searchParams.get('id') || ''));
         }
         if (route === '/run' && req.method === 'POST') {
-          const { source } = await readJson(req);
+          const body = await readJson(req);
+          const src = body.source === 'x' ? 'x' : 'weibo';
           const cfg = await loadConfig();
-          const items = source === 'x' ? await collectX(cfg) : await collectWeibo(cfg);
-          const summary = await summarize(ctx, cfg, source === 'x' ? 'x' : 'weibo', items);
-          const meta = await saveDigest(source === 'x' ? 'x' : 'weibo', items, summary);
-          await pruneDigests(source === 'x' ? 'x' : 'weibo', cfg.retentionDays);
-          return send(res, 200, { ok: true, ...meta });
+          const gate = await acquireRun(src, { force: body.force === true });
+          if (!gate.ok) {
+            return send(res, 200, {
+              ok: true, skipped: true, source: src,
+              message: '最近 10 分钟内已抓取过' + (src === 'x' ? ' X' : '微博') + '，已跳过重复抓取',
+              lastAt: gate.lastAt, lastId: gate.lastId,
+            });
+          }
+          try {
+            const items = src === 'x' ? await collectX(cfg) : await collectWeibo(cfg);
+            const summary = await summarize(ctx, cfg, src, items);
+            const meta = await saveDigest(src, items, summary);
+            await pruneDigests(src, cfg.retentionDays);
+            await recordRun(src, meta.id);
+            return send(res, 200, { ok: true, ...meta });
+          } finally { await gate.release(); }
         }
         return send(res, 404, { error: 'not found' });
       } catch (e) {
@@ -335,12 +410,17 @@ export function apply(ctx) {
       if (lastRun.get(hm)) return;
       lastRun.set(hm, true);
       for (const source of ['weibo', 'x']) {
+        // 跨进程去重：另一个 profile 已经在这个窗口里抓过就跳过，避免同一时间生成多份简报。
+        const gate = await acquireRun(source).catch((e) => { console.error('[dsh-feeds] dedupe lock failed', source, e); return { ok: true, release: () => {} }; });
+        if (!gate.ok) { console.log('[dsh-feeds] scheduled run skipped', source, 'last at', gate.lastAt); continue; }
         try {
           const items = source === 'x' ? await collectX(cfg) : await collectWeibo(cfg);
           const summary = await summarize(ctx, cfg, source, items);
-          await saveDigest(source, items, summary);
+          const meta = await saveDigest(source, items, summary);
           await pruneDigests(source, cfg.retentionDays);
+          await recordRun(source, meta.id);
         } catch (e) { console.error('[dsh-feeds] scheduled run failed', source, e); }
+        finally { await gate.release(); }
       }
     } catch {}
   }, 30000);

@@ -7,7 +7,8 @@ window.__ModuleLoader__.load({
 
     const S = {
       overlay: { position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', flexDirection: 'column',
-                 background: 'Canvas', color: 'CanvasText', boxSizing: 'border-box' },
+                 background: 'Canvas', color: 'CanvasText', boxSizing: 'border-box',
+                 maxWidth: '100vw', overflowX: 'hidden' },
       bar: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px', minWidth: 0,
              borderBottom: '1px solid rgba(127,127,127,.3)', boxSizing: 'border-box', flexWrap: 'wrap' },
       close: { width: 44, height: 44, flex: '0 0 44px', borderRadius: '50%', border: '1px solid rgba(127,127,127,.35)',
@@ -18,8 +19,9 @@ window.__ModuleLoader__.load({
                       background: 'transparent', color: 'inherit' }),
       small: { padding: '6px 10px', borderRadius: 8, border: '1px solid rgba(127,127,127,.3)',
                background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 13 },
-      body: { flex: 1, overflow: 'auto', padding: '12px 16px 48px', maxWidth: 820, width: '100%',
-              margin: '0 auto', boxSizing: 'border-box', minWidth: 0 },
+      body: { flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '12px 16px 48px', maxWidth: 820,
+              width: '100%', margin: '0 auto', boxSizing: 'border-box', minWidth: 0,
+              overflowWrap: 'anywhere', wordBreak: 'break-word' },
       item: { display: 'block', width: '100%', textAlign: 'left', padding: '10px 12px', margin: '6px 0',
               borderRadius: 10, border: '1px solid rgba(127,127,127,.25)', background: 'transparent',
               color: 'inherit', cursor: 'pointer', boxSizing: 'border-box' },
@@ -28,8 +30,10 @@ window.__ModuleLoader__.load({
                border: '1px solid rgba(127,127,127,.35)', background: 'transparent', color: 'inherit',
                boxSizing: 'border-box', font: 'inherit' },
       label: { display: 'block', fontSize: 13, opacity: .75, marginTop: 10 },
-      post: { padding: '10px 0', borderBottom: '1px solid rgba(127,127,127,.18)', lineHeight: 1.65, fontSize: 15 },
-      link: { color: '#1d9bf0', textDecoration: 'none' },
+      post: { padding: '10px 0', borderBottom: '1px solid rgba(127,127,127,.18)', lineHeight: 1.65, fontSize: 15,
+              overflowWrap: 'anywhere', wordBreak: 'break-word', maxWidth: '100%', minWidth: 0 },
+      text: { overflowWrap: 'anywhere', wordBreak: 'break-word', maxWidth: '100%' },
+      link: { color: '#1d9bf0', textDecoration: 'none', wordBreak: 'break-all' },
     };
 
     async function api(path, opts) {
@@ -68,7 +72,7 @@ window.__ModuleLoader__.load({
       lines.forEach((line, idx) => {
         const t = line.trim();
         const li = t.match(/^[-*]\s+(.*)$/);
-        if (li) { list.push(h("li", { key: idx, style: { margin: "4px 0" } }, inline(li[1]))); return; }
+        if (li) { list.push(h("li", { key: idx, style: { margin: "4px 0", overflowWrap: "anywhere", wordBreak: "break-word" } }, inline(li[1]))); return; }
         flush();
         if (!t) return;
         const h2 = t.match(/^##\s+(.*)$/);
@@ -77,7 +81,7 @@ window.__ModuleLoader__.load({
         if (h1) { blocks.push(h("h2", { key: idx, style: { fontSize: 19, margin: "12px 0 8px" } }, inline(h1[1]))); return; }
         const quote = t.match(/^>\s?(.*)$/);
         if (quote) { blocks.push(h("blockquote", { key: idx, style: { margin: "8px 0", padding: "4px 12px", borderLeft: "3px solid rgba(127,127,127,.4)", opacity: .8 } }, inline(quote[1]))); return; }
-        blocks.push(h("p", { key: idx, style: { margin: "6px 0" } }, inline(t)));
+        blocks.push(h("p", { key: idx, style: { margin: "6px 0", overflowWrap: "anywhere", wordBreak: "break-word" } }, inline(t)));
       });
       flush();
       return h("div", null, blocks);
@@ -447,7 +451,9 @@ window.__ModuleLoader__.load({
       const [digest, setDigest] = React.useState(null);
       const [cfg, setCfg] = React.useState(null);
       const [err, setErr] = React.useState('');
-      const [busy, setBusy] = React.useState(false);
+      // busy 记录每个来源各自是否在抓：微博逐个请求 36 个账号 + 16 个关键词要约 1~2 分钟，
+      // 不能因为切到 X 标签就让按钮恢复成「抓取」、也不能让 X 的完成把微博的进度覆盖掉。
+      const [busy, setBusy] = React.useState({ weibo: false, x: false });
 
       const loadList = React.useCallback(async (source) => {
         setList(null); setErr('');
@@ -458,13 +464,15 @@ window.__ModuleLoader__.load({
       React.useEffect(() => { loadList(tab); }, [tab, loadList]);
       React.useEffect(() => { api('/config').then(c => { setCfg(c); if (!(c.weibo.accounts||[]).length && !(c.weibo.keywords||[]).length && !(c.x.accounts||[]).length) setView('presets'); }).catch(() => {}); }, []);
 
-      async function run() {
-        setBusy(true); setErr('');
+      async function run(source) {
+        if (busy[source]) return;
+        setBusy(b => ({ ...b, [source]: true })); setErr('');
         try {
-          await api('/run', { method: 'POST', body: JSON.stringify({ source: tab }) });
-          await loadList(tab);
+          const res = await api('/run', { method: 'POST', body: JSON.stringify({ source }) });
+          // 10 分钟防重：刚抓过或另一个 profile 刚抓过时，服务端返回 skipped。
+          setErr(res?.skipped ? (res.message || '最近抓取过，已跳过') : '');
         } catch (e) { setErr(e.message); }
-        setBusy(false);
+        finally { setBusy(b => ({ ...b, [source]: false })); loadList(tab); }
       }
       async function open(item) {
         setErr('');
@@ -480,7 +488,8 @@ window.__ModuleLoader__.load({
           h('span', { style: { flex: 1 } }),
           h('button', { type: 'button', style: S.small, onClick: () => setView(view === 'list' ? 'settings' : 'list') },
             view === 'list' ? '设置' : '返回'),
-          h('button', { type: 'button', style: S.small, onClick: run, disabled: busy }, busy ? '抓取中…' : '抓取')
+          h('button', { type: 'button', style: S.small, onClick: () => run(tab), disabled: busy[tab] },
+            busy[tab] ? '抓取中…' : (tab === 'weibo' ? '抓取微博' : '抓取 X'))
         ),
         h('div', { style: S.body },
           err ? h('p', { style: { color: 'tomato' } }, err) : null,
@@ -494,8 +503,8 @@ window.__ModuleLoader__.load({
               ),
               digest.summary ? h(Markdown, { text: digest.summary }) : null,
               (digest.items || []).map((p, i) => h('div', { key: i, style: S.post },
-                h('div', null, p.text),
-                h('div', { style: S.meta },
+                h('div', { style: S.text }, p.text),
+                h('div', { style: { ...S.meta, ...S.text } },
                   h('a', { href: p.url, target: '_blank', rel: 'noopener noreferrer', style: S.link }, '@' + p.author),
                   ' · ' + new Date(p.time).toLocaleString()
                 )
